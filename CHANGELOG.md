@@ -56,3 +56,6 @@
 * Automated DNS validation now waits for DNS propagation: after publishing validation records, DigiCert is re-checked up to three times (after 5, 10, and 20 seconds) before the enrollment is returned as External Validation  
 * Automated DNS validation now checks the dcv_status and order_status returned by DigiCert rather than treating any successful check-dcv response as validated; enrollments whose validation or order is still pending are returned as External Validation  
 * Fix for failure to retrieve the certificate chain after successful domain validation: the chain response is now checked, and if the certificate cannot be retrieved yet it is picked up on the next sync rather than failing the enrollment  
+* Add 'persistent-txt' as a valid DnsValidationMethod. Using it together with DnsValidationEnabled=true is a configuration error  
+* DnsValidationMethod no longer defaults to 'email'. If it is not set, no DCV method is sent and DigiCert uses the account's default validation method. Unrecognized values are treated the same way rather than falling back to email  
+* If DnsValidationEnabled is true, DnsValidationMethod must now be specified as either 'txt' or 'cname' ('email' and 'persistent-txt' are not allowed); otherwise the configuration is rejected and enrollments fail before an order is submitted to DigiCert  
