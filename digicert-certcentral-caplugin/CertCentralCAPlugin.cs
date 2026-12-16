@@ -39,6 +39,9 @@ namespace Keyfactor.Extensions.CAPlugin.DigiCert
 
 		private Dictionary<int, string> DCVTokens { get; } = new Dictionary<int, string>();
 
+		// Wait before each check-dcv attempt after publishing DNS validation records (to allow for DNS propagation)
+		private static readonly TimeSpan[] DcvCheckDelays = { TimeSpan.FromSeconds(5), TimeSpan.FromSeconds(10), TimeSpan.FromSeconds(20) };
+
 		public CertCentralCAPlugin(IDomainValidatorFactory domainValidatorFactory)
 		{
 			_domainValidatorFactory = domainValidatorFactory;
@@ -1333,8 +1336,39 @@ namespace Keyfactor.Extensions.CAPlugin.DigiCert
 								}
 							}
 
-							var dcvcheck = client.DVCheckDCV(new DVCheckDCVRequest((int)orderID));
-							if (dcvcheck.Status == CertCentralBaseResponse.StatusType.ERROR)
+							// Newly published DNS records take time to propagate, so give DigiCert a few chances to see them
+							// before giving up. If no record was published at all, waiting is pointless: check once, immediately.
+							bool anyStaged = errors.Count < domains.Count;
+							TimeSpan[] checkDelays = anyStaged ? DcvCheckDelays : new[] { TimeSpan.Zero };
+							bool checkFailed = true;
+							bool dcvPending = false;
+							for (int attempt = 0; attempt < checkDelays.Length; attempt++)
+							{
+								if (checkDelays[attempt] > TimeSpan.Zero)
+								{
+									_logger.LogDebug($"Waiting {checkDelays[attempt].TotalSeconds}s for DNS propagation before check-dcv attempt {attempt + 1}/{checkDelays.Length} for order {orderID}");
+									await Task.Delay(checkDelays[attempt], CancellationToken.None);
+								}
+
+								var dcvcheck = client.DVCheckDCV(new DVCheckDCVRequest((int)orderID));
+								checkFailed = dcvcheck.Status == CertCentralBaseResponse.StatusType.ERROR;
+								if (!checkFailed)
+								{
+									_logger.LogDebug($"check-dcv for order {orderID} returned dcv_status '{dcvcheck.dcv_status}', order_status '{dcvcheck.order_status}'");
+								}
+								// A successful HTTP response does not mean validation completed; DigiCert reports that in dcv_status and order_status.
+								dcvPending = !checkFailed
+									&& (string.Equals(dcvcheck.dcv_status, "pending", StringComparison.OrdinalIgnoreCase)
+										|| string.Equals(dcvcheck.order_status, "pending", StringComparison.OrdinalIgnoreCase));
+
+								// An error response is retried too: it may just mean DigiCert can't see the record yet.
+								if (!checkFailed && !dcvPending)
+								{
+									break;
+								}
+							}
+
+							if (checkFailed || dcvPending)
 							{
 								if (errors.Count > 0)
 								{
@@ -1351,12 +1385,30 @@ namespace Keyfactor.Extensions.CAPlugin.DigiCert
 							}
 							else
 							{
+								// Validation passed, but the cert may not be issued yet. Don't fail the enrollment if it can't be retrieved
+								// now: the order exists and a later sync will pick the certificate up.
 								var certChain = client.GetCertificateChain(new CertificateChainRequest(orderResponse.CertificateId.Value.ToString()));
-								string certPem = certChain.Intermediates.SingleOrDefault(c => c.SubjectCommonName.Equals(commonName, StringComparison.OrdinalIgnoreCase))?.PEM;
-								certificate = certPem;
-								ViewCertificateOrderResponse newCertificateOrderResponse = client.ViewCertificateOrder(new ViewCertificateOrderRequest(orderID));
+								if (certChain.Status == CertCentralBaseResponse.StatusType.SUCCESS && certChain.Intermediates != null && certChain.Intermediates.Count > 0)
+								{
+									// Prefer the element matching the common name; otherwise the leaf is the first element (as in GetSingleRecord)
+									certificate = (certChain.Intermediates.FirstOrDefault(c => string.Equals(c.SubjectCommonName, commonName, StringComparison.OrdinalIgnoreCase))
+										?? certChain.Intermediates[0]).PEM;
+								}
+								else
+								{
+									_logger.LogWarning($"Domain validation passed for order {orderID}, but no certificate chain could be retrieved yet: {certChain.Errors?.FirstOrDefault()?.message ?? "empty chain"}. Certificate will be picked up on future sync.");
+								}
 
-								status = GetCertificateStatusFromCA(newCertificateOrderResponse.status, (int)orderID);
+								ViewCertificateOrderResponse newCertificateOrderResponse = client.ViewCertificateOrder(new ViewCertificateOrderRequest(orderID));
+								if (newCertificateOrderResponse.Status == CertCentralBaseResponse.StatusType.ERROR)
+								{
+									_logger.LogWarning($"Unable to re-read order {orderID} after domain validation: {newCertificateOrderResponse.Errors?.FirstOrDefault()?.message}");
+									status = (int)EndEntityStatus.INPROCESS;
+								}
+								else
+								{
+									status = GetCertificateStatusFromCA(newCertificateOrderResponse.status, (int)orderID);
+								}
 							}
 						}
 						_logger.LogDebug($"Saving DCV token for order {orderResponse.OrderId}");
