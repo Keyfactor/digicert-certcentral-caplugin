@@ -52,7 +52,7 @@
                 },
                 {
                     "name": "DnsValidationMethod",
-                    "description": "The DNS validation method to use. Default value is 'email'. Other valid values are 'txt' and 'cname' If using automated DNS validation, 'txt' is the preferred method."
+                    "description": "The DNS validation method to use. Valid values are 'email', 'txt', 'cname', and 'persistent-txt'. If left empty, no method is specified and DigiCert uses the account's default validation method. When DnsValidationEnabled is true, a method must be specified and must be either 'txt' or 'cname' ('txt' is preferred). 'email' and 'persistent-txt' cannot be used when DnsValidationEnabled is true."
                 },
                 {
                     "name": "DnsValidationEnabled",

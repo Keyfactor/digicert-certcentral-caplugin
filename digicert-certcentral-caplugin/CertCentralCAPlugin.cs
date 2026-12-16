@@ -39,6 +39,29 @@ namespace Keyfactor.Extensions.CAPlugin.DigiCert
 
 		private Dictionary<int, string> DCVTokens { get; } = new Dictionary<int, string>();
 
+		// DigiCert dcv_method value for persistent DNS TXT validation
+		private const string PersistentTxtDcvMethod = "persistent-txt";
+
+		/// <summary>
+		/// Returns an error message if DnsValidationEnabled is true and DnsValidationMethod is not 'txt' or 'cname', otherwise null.
+		/// </summary>
+		private static string GetDnsValidationConfigError(string method, bool dnsValidationEnabled)
+		{
+			if (!dnsValidationEnabled
+				|| string.Equals(method, "txt", StringComparison.OrdinalIgnoreCase)
+				|| string.Equals(method, "cname", StringComparison.OrdinalIgnoreCase))
+			{
+				return null;
+			}
+
+			if (string.IsNullOrWhiteSpace(method))
+			{
+				return "DnsValidationMethod must be specified when DnsValidationEnabled is true. Valid values are 'txt' and 'cname'.";
+			}
+
+			return $"DnsValidationMethod '{method}' is not available for automated validation. Valid values are 'txt' and 'cname'.";
+		}
+
 		// Wait before each check-dcv attempt after publishing DNS validation records (to allow for DNS propagation)
 		private static readonly TimeSpan[] DcvCheckDelays = { TimeSpan.FromSeconds(5), TimeSpan.FromSeconds(10), TimeSpan.FromSeconds(20) };
 
@@ -271,9 +294,14 @@ namespace Keyfactor.Extensions.CAPlugin.DigiCert
 				orderRequest.Certificate.OrganizationUnits = ous;
 			}
 
-			string dcvMethod = "email";
+			// null means no DCV method is sent, so DigiCert uses the account's default method
+			string dcvMethod = null;
 
-			if (string.Equals(_config.DnsValidationMethod, "email", StringComparison.OrdinalIgnoreCase))
+			if (string.IsNullOrWhiteSpace(_config.DnsValidationMethod))
+			{
+				_logger.LogTrace("No DnsValidationMethod configured. Not specifying a DCV method; DigiCert will use the account default");
+			}
+			else if (string.Equals(_config.DnsValidationMethod, "email", StringComparison.OrdinalIgnoreCase))
 			{
 				_logger.LogTrace($"Selecting DCV method 'email'");
 				dcvMethod = "email";
@@ -288,10 +316,23 @@ namespace Keyfactor.Extensions.CAPlugin.DigiCert
 				_logger.LogTrace($"Selecting DCV method 'dns-cname-token'");
 				dcvMethod = "dns-cname-token";
 			}
+			else if (string.Equals(_config.DnsValidationMethod, "persistent-txt", StringComparison.OrdinalIgnoreCase))
+			{
+				_logger.LogTrace($"Selecting DCV method '{PersistentTxtDcvMethod}'");
+				dcvMethod = PersistentTxtDcvMethod;
+			}
 			else
 			{
-				_logger.LogWarning($"Unexpeted DCV method '{_config.DnsValidationMethod}'. Falling back to default of 'email'");
-				dcvMethod = "email";
+				_logger.LogWarning($"Unexpected DCV method '{_config.DnsValidationMethod}'. Not specifying a DCV method; DigiCert will use the account default");
+				dcvMethod = null;
+			}
+
+			// Fail before placing an order that can't be validated as configured
+			string dnsConfigError = GetDnsValidationConfigError(_config.DnsValidationMethod, _config.DnsValidationEnabled);
+			if (dnsConfigError != null)
+			{
+				_logger.LogError(dnsConfigError);
+				throw new Exception(dnsConfigError);
 			}
 
 			orderRequest.DCVMethod = dcvMethod;
@@ -540,10 +581,12 @@ namespace Keyfactor.Extensions.CAPlugin.DigiCert
 				},
 				[CertCentralConstants.Config.DNS_VALIDATION_METHOD] = new PropertyConfigInfo()
 				{
-					Comments = "The DNS validation method to use. Default value is 'email'. Other valid values are 'txt' and 'cname' " +
-							   "If using automated DNS validation, 'txt' is the preferred method.",
+					Comments = "The DNS validation method to use. Valid values are 'email', 'txt', 'cname', and 'persistent-txt'. If left empty, no method " +
+							   "is specified and DigiCert uses the account's default validation method. When DnsValidationEnabled is true, a method must be specified and " +
+							   "must be either 'txt' or 'cname' ('txt' is preferred). 'email' and 'persistent-txt' cannot be used when " +
+							   "DnsValidationEnabled is true.",
 					Hidden = false,
-					DefaultValue = "email",
+					DefaultValue = "",
 					Type = "String"
 				},
 				[CertCentralConstants.Config.DNS_VALIDATION_ENABLED] = new PropertyConfigInfo()
@@ -1085,6 +1128,17 @@ namespace Keyfactor.Extensions.CAPlugin.DigiCert
 				_logger.LogTrace("Region not specified, using US default");
 			}
 
+			_logger.LogTrace("Checking the DNS validation settings.");
+			string dnsValidationMethod = connectionInfo.ContainsKey(CertCentralConstants.Config.DNS_VALIDATION_METHOD) ? connectionInfo[CertCentralConstants.Config.DNS_VALIDATION_METHOD]?.ToString() : null;
+			bool dnsValidationEnabled = connectionInfo.ContainsKey(CertCentralConstants.Config.DNS_VALIDATION_ENABLED)
+				&& bool.TryParse(connectionInfo[CertCentralConstants.Config.DNS_VALIDATION_ENABLED]?.ToString(), out bool parsedDnsEnabled)
+				&& parsedDnsEnabled;
+			string dnsConfigError = GetDnsValidationConfigError(dnsValidationMethod, dnsValidationEnabled);
+			if (dnsConfigError != null)
+			{
+				errors.Add(dnsConfigError);
+			}
+
 			CertCentralClient digiClient = new CertCentralClient(apiKey, region);
 			ListDomainsResponse domains = digiClient.ListDomains(new ListDomainsRequest());
 			_logger.LogDebug("Domain Status: " + domains.Status);
@@ -1280,7 +1334,8 @@ namespace Keyfactor.Extensions.CAPlugin.DigiCert
 						if (!_config.DnsValidationEnabled)
 						{
 							_logger.LogTrace($"Automated DNS validation not enabled. Returning DCV token in enrollment context");
-							context.Add(dcvMethod, orderResponse.DCVRandomValue);
+							// If no DCV method was specified, DigiCert chose one; use the method it reports for the order as the key
+							context.Add(dcvMethod ?? certificateOrderResponse.dcv_method ?? "dcv-token", orderResponse.DCVRandomValue);
 						}
 						else
 						{
