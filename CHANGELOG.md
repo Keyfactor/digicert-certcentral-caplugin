@@ -51,3 +51,8 @@
 
 ### 3.0.0  
 * Add support for automated domain validation via DNS gateway plugins.  
+
+### 3.0.1  
+* Automated DNS validation now waits for DNS propagation: after publishing validation records, DigiCert is re-checked up to three times (after 5, 10, and 20 seconds) before the enrollment is returned as External Validation  
+* Automated DNS validation now checks the dcv_status and order_status returned by DigiCert rather than treating any successful check-dcv response as validated; enrollments whose validation or order is still pending are returned as External Validation  
+* Fix for failure to retrieve the certificate chain after successful domain validation: the chain response is now checked, and if the certificate cannot be retrieved yet it is picked up on the next sync rather than failing the enrollment  
