@@ -20,7 +20,7 @@ This plugin integrates with the AnyCA Gateway **DNS provider plugin framework** 
 
 DigiCert supports both **TXT** and **CNAME** records for DNS validation, the choice of which is provided by the appropriate configuration field. **TXT** records are the preferred method.
 
-`DnsValidationMethod` defines whether you wish to use TXT, CNAME, or email validation. Only TXT or CNAME will work with the automated validation.
+`DnsValidationMethod` defines whether you wish to use TXT, CNAME, persistent TXT (`persistent-txt`), or email validation. If left empty, no method is specified and DigiCert uses the default validation method configured on your account. When `DnsValidationEnabled` is true, a method must be specified and must be either `txt` or `cname`; `email` and `persistent-txt` cannot be used with automated validation, and doing so is a configuration error.
 `DnsValidationEnabled` determines whether to use the automated validation. Make sure you have the necessary DNS plugins installed and configured before enabling. If `DnsValidationMethod` is set to either TXT or CNAME but `DnsValidationEnabled` is false, then unvalidated enrollment requests will get a status of External Validation, and the necessary TXT or CNAME token will be instead returned to the enrollment caller to be used to manually update the DNS record.
 
 ## Certificate Template Creation Step
