@@ -39,6 +39,32 @@ namespace Keyfactor.Extensions.CAPlugin.DigiCert
 
 		private Dictionary<int, string> DCVTokens { get; } = new Dictionary<int, string>();
 
+		// DigiCert dcv_method value for persistent DNS TXT validation
+		private const string PersistentTxtDcvMethod = "persistent-txt";
+
+		/// <summary>
+		/// Returns an error message if DnsValidationEnabled is true and DnsValidationMethod is not 'txt' or 'cname', otherwise null.
+		/// </summary>
+		private static string GetDnsValidationConfigError(string method, bool dnsValidationEnabled)
+		{
+			if (!dnsValidationEnabled
+				|| string.Equals(method, "txt", StringComparison.OrdinalIgnoreCase)
+				|| string.Equals(method, "cname", StringComparison.OrdinalIgnoreCase))
+			{
+				return null;
+			}
+
+			if (string.IsNullOrWhiteSpace(method))
+			{
+				return "DnsValidationMethod must be specified when DnsValidationEnabled is true. Valid values are 'txt' and 'cname'.";
+			}
+
+			return $"DnsValidationMethod '{method}' is not available for automated validation. Valid values are 'txt' and 'cname'.";
+		}
+
+		// Wait before each check-dcv attempt after publishing DNS validation records (to allow for DNS propagation)
+		private static readonly TimeSpan[] DcvCheckDelays = { TimeSpan.FromSeconds(5), TimeSpan.FromSeconds(10), TimeSpan.FromSeconds(20) };
+
 		public CertCentralCAPlugin(IDomainValidatorFactory domainValidatorFactory)
 		{
 			_domainValidatorFactory = domainValidatorFactory;
@@ -268,9 +294,14 @@ namespace Keyfactor.Extensions.CAPlugin.DigiCert
 				orderRequest.Certificate.OrganizationUnits = ous;
 			}
 
-			string dcvMethod = "email";
+			// null means no DCV method is sent, so DigiCert uses the account's default method
+			string dcvMethod = null;
 
-			if (string.Equals(_config.DnsValidationMethod, "email", StringComparison.OrdinalIgnoreCase))
+			if (string.IsNullOrWhiteSpace(_config.DnsValidationMethod))
+			{
+				_logger.LogTrace("No DnsValidationMethod configured. Not specifying a DCV method; DigiCert will use the account default");
+			}
+			else if (string.Equals(_config.DnsValidationMethod, "email", StringComparison.OrdinalIgnoreCase))
 			{
 				_logger.LogTrace($"Selecting DCV method 'email'");
 				dcvMethod = "email";
@@ -285,10 +316,23 @@ namespace Keyfactor.Extensions.CAPlugin.DigiCert
 				_logger.LogTrace($"Selecting DCV method 'dns-cname-token'");
 				dcvMethod = "dns-cname-token";
 			}
+			else if (string.Equals(_config.DnsValidationMethod, "persistent-txt", StringComparison.OrdinalIgnoreCase))
+			{
+				_logger.LogTrace($"Selecting DCV method '{PersistentTxtDcvMethod}'");
+				dcvMethod = PersistentTxtDcvMethod;
+			}
 			else
 			{
-				_logger.LogWarning($"Unexpeted DCV method '{_config.DnsValidationMethod}'. Falling back to default of 'email'");
-				dcvMethod = "email";
+				_logger.LogWarning($"Unexpected DCV method '{_config.DnsValidationMethod}'. Not specifying a DCV method; DigiCert will use the account default");
+				dcvMethod = null;
+			}
+
+			// Fail before placing an order that can't be validated as configured
+			string dnsConfigError = GetDnsValidationConfigError(_config.DnsValidationMethod, _config.DnsValidationEnabled);
+			if (dnsConfigError != null)
+			{
+				_logger.LogError(dnsConfigError);
+				throw new Exception(dnsConfigError);
 			}
 
 			orderRequest.DCVMethod = dcvMethod;
@@ -537,10 +581,12 @@ namespace Keyfactor.Extensions.CAPlugin.DigiCert
 				},
 				[CertCentralConstants.Config.DNS_VALIDATION_METHOD] = new PropertyConfigInfo()
 				{
-					Comments = "The DNS validation method to use. Default value is 'email'. Other valid values are 'txt' and 'cname' " +
-							   "If using automated DNS validation, 'txt' is the preferred method.",
+					Comments = "The DNS validation method to use. Valid values are 'email', 'txt', 'cname', and 'persistent-txt'. If left empty, no method " +
+							   "is specified and DigiCert uses the account's default validation method. When DnsValidationEnabled is true, a method must be specified and " +
+							   "must be either 'txt' or 'cname' ('txt' is preferred). 'email' and 'persistent-txt' cannot be used when " +
+							   "DnsValidationEnabled is true.",
 					Hidden = false,
-					DefaultValue = "email",
+					DefaultValue = "",
 					Type = "String"
 				},
 				[CertCentralConstants.Config.DNS_VALIDATION_ENABLED] = new PropertyConfigInfo()
@@ -1082,6 +1128,17 @@ namespace Keyfactor.Extensions.CAPlugin.DigiCert
 				_logger.LogTrace("Region not specified, using US default");
 			}
 
+			_logger.LogTrace("Checking the DNS validation settings.");
+			string dnsValidationMethod = connectionInfo.ContainsKey(CertCentralConstants.Config.DNS_VALIDATION_METHOD) ? connectionInfo[CertCentralConstants.Config.DNS_VALIDATION_METHOD]?.ToString() : null;
+			bool dnsValidationEnabled = connectionInfo.ContainsKey(CertCentralConstants.Config.DNS_VALIDATION_ENABLED)
+				&& bool.TryParse(connectionInfo[CertCentralConstants.Config.DNS_VALIDATION_ENABLED]?.ToString(), out bool parsedDnsEnabled)
+				&& parsedDnsEnabled;
+			string dnsConfigError = GetDnsValidationConfigError(dnsValidationMethod, dnsValidationEnabled);
+			if (dnsConfigError != null)
+			{
+				errors.Add(dnsConfigError);
+			}
+
 			CertCentralClient digiClient = new CertCentralClient(apiKey, region);
 			ListDomainsResponse domains = digiClient.ListDomains(new ListDomainsRequest());
 			_logger.LogDebug("Domain Status: " + domains.Status);
@@ -1277,7 +1334,8 @@ namespace Keyfactor.Extensions.CAPlugin.DigiCert
 						if (!_config.DnsValidationEnabled)
 						{
 							_logger.LogTrace($"Automated DNS validation not enabled. Returning DCV token in enrollment context");
-							context.Add(dcvMethod, orderResponse.DCVRandomValue);
+							// If no DCV method was specified, DigiCert chose one; use the method it reports for the order as the key
+							context.Add(dcvMethod ?? certificateOrderResponse.dcv_method ?? "dcv-token", orderResponse.DCVRandomValue);
 						}
 						else
 						{
@@ -1333,8 +1391,39 @@ namespace Keyfactor.Extensions.CAPlugin.DigiCert
 								}
 							}
 
-							var dcvcheck = client.DVCheckDCV(new DVCheckDCVRequest((int)orderID));
-							if (dcvcheck.Status == CertCentralBaseResponse.StatusType.ERROR)
+							// Newly published DNS records take time to propagate, so give DigiCert a few chances to see them
+							// before giving up. If no record was published at all, waiting is pointless: check once, immediately.
+							bool anyStaged = errors.Count < domains.Count;
+							TimeSpan[] checkDelays = anyStaged ? DcvCheckDelays : new[] { TimeSpan.Zero };
+							bool checkFailed = true;
+							bool dcvPending = false;
+							for (int attempt = 0; attempt < checkDelays.Length; attempt++)
+							{
+								if (checkDelays[attempt] > TimeSpan.Zero)
+								{
+									_logger.LogDebug($"Waiting {checkDelays[attempt].TotalSeconds}s for DNS propagation before check-dcv attempt {attempt + 1}/{checkDelays.Length} for order {orderID}");
+									await Task.Delay(checkDelays[attempt], CancellationToken.None);
+								}
+
+								var dcvcheck = client.DVCheckDCV(new DVCheckDCVRequest((int)orderID));
+								checkFailed = dcvcheck.Status == CertCentralBaseResponse.StatusType.ERROR;
+								if (!checkFailed)
+								{
+									_logger.LogDebug($"check-dcv for order {orderID} returned dcv_status '{dcvcheck.dcv_status}', order_status '{dcvcheck.order_status}'");
+								}
+								// A successful HTTP response does not mean validation completed; DigiCert reports that in dcv_status and order_status.
+								dcvPending = !checkFailed
+									&& (string.Equals(dcvcheck.dcv_status, "pending", StringComparison.OrdinalIgnoreCase)
+										|| string.Equals(dcvcheck.order_status, "pending", StringComparison.OrdinalIgnoreCase));
+
+								// An error response is retried too: it may just mean DigiCert can't see the record yet.
+								if (!checkFailed && !dcvPending)
+								{
+									break;
+								}
+							}
+
+							if (checkFailed || dcvPending)
 							{
 								if (errors.Count > 0)
 								{
@@ -1351,12 +1440,30 @@ namespace Keyfactor.Extensions.CAPlugin.DigiCert
 							}
 							else
 							{
+								// Validation passed, but the cert may not be issued yet. Don't fail the enrollment if it can't be retrieved
+								// now: the order exists and a later sync will pick the certificate up.
 								var certChain = client.GetCertificateChain(new CertificateChainRequest(orderResponse.CertificateId.Value.ToString()));
-								string certPem = certChain.Intermediates.SingleOrDefault(c => c.SubjectCommonName.Equals(commonName, StringComparison.OrdinalIgnoreCase))?.PEM;
-								certificate = certPem;
-								ViewCertificateOrderResponse newCertificateOrderResponse = client.ViewCertificateOrder(new ViewCertificateOrderRequest(orderID));
+								if (certChain.Status == CertCentralBaseResponse.StatusType.SUCCESS && certChain.Intermediates != null && certChain.Intermediates.Count > 0)
+								{
+									// Prefer the element matching the common name; otherwise the leaf is the first element (as in GetSingleRecord)
+									certificate = (certChain.Intermediates.FirstOrDefault(c => string.Equals(c.SubjectCommonName, commonName, StringComparison.OrdinalIgnoreCase))
+										?? certChain.Intermediates[0]).PEM;
+								}
+								else
+								{
+									_logger.LogWarning($"Domain validation passed for order {orderID}, but no certificate chain could be retrieved yet: {certChain.Errors?.FirstOrDefault()?.message ?? "empty chain"}. Certificate will be picked up on future sync.");
+								}
 
-								status = GetCertificateStatusFromCA(newCertificateOrderResponse.status, (int)orderID);
+								ViewCertificateOrderResponse newCertificateOrderResponse = client.ViewCertificateOrder(new ViewCertificateOrderRequest(orderID));
+								if (newCertificateOrderResponse.Status == CertCentralBaseResponse.StatusType.ERROR)
+								{
+									_logger.LogWarning($"Unable to re-read order {orderID} after domain validation: {newCertificateOrderResponse.Errors?.FirstOrDefault()?.message}");
+									status = (int)EndEntityStatus.INPROCESS;
+								}
+								else
+								{
+									status = GetCertificateStatusFromCA(newCertificateOrderResponse.status, (int)orderID);
+								}
 							}
 						}
 						_logger.LogDebug($"Saving DCV token for order {orderResponse.OrderId}");
